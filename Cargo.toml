@@ -1,0 +1,31 @@
+[package]
+name = "srp-registrar"
+description = "SRP registrar (RFC 9665) for a LAN, publishing registrations by mDNS through avahi"
+repository = "https://github.com/tarasglek/srp-registrar"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "srp-registrar"
+path = "src/bin/srp-registrar.rs"
+
+[[bin]]
+name = "srp-register"
+path = "src/bin/srp-register.rs"
+
+[dependencies]
+# rs-thread is young and has one author: pinned to a reviewed commit.
+rs-thread-dns = { git = "https://github.com/markushx/rs-thread", rev = "c78f19b3a9a1b97356ae8ee678276142d07f58e5", default-features = false, features = ["srp-server", "srp-client"] }
+rs-thread-core = { git = "https://github.com/markushx/rs-thread", rev = "c78f19b3a9a1b97356ae8ee678276142d07f58e5", features = ["ecdsa", "soft-crypto"] }
+heapless = "0.9"
+rand_core = { version = "0.10", default-features = false }
+serde = "1"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
