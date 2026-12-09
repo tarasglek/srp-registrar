@@ -79,13 +79,36 @@ pub fn dotted(labels: impl Iterator<Item = impl AsRef<[u8]>>) -> String {
         .join(".")
 }
 
-/// TXT rdata (length-prefixed strings) as separate strings.
+/// TXT rdata (length-prefixed strings) as separate strings, without empty ones. An empty TXT record is one
+/// zero-length string on the wire (RFC 6763 §6.1); avahi rejects zero-length strings ("Invalid record").
 pub fn txt_strings(mut txt: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     while let Some((&n, rest)) = txt.split_first() {
         let n = (n as usize).min(rest.len());
-        out.push(rest[..n].to_vec());
+        if n > 0 {
+            out.push(rest[..n].to_vec());
+        }
         txt = &rest[n..];
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn txt_empty_record_is_no_strings() {
+        assert!(txt_strings(&[0]).is_empty());
+        assert_eq!(txt_strings(b"\x03a=b\x00\x01c"), vec![b"a=b".to_vec(), b"c".to_vec()]);
+    }
+
+    #[test]
+    fn prefix_contains() {
+        let p: Prefix = "fd12:3456:789a::/48".parse().unwrap();
+        assert!(p.contains(&"fd12:3456:789a:1::5".parse().unwrap()));
+        assert!(!p.contains(&"fd12:3456:789b::5".parse().unwrap()));
+        let all: Prefix = "::/0".parse().unwrap();
+        assert!(all.contains(&"2001:db8::1".parse().unwrap()));
+    }
 }
