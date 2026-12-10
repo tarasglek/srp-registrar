@@ -19,11 +19,29 @@ at one known address".
   TXT. When a lease expires or the host deletes itself, the group goes away.
 - Answers unicast DNS-SD queries (PTR, SRV, TXT, AAAA, KEY) for `default.service.arpa` from the same
   registrations.
+- Discovery proxy ([RFC 8766](https://www.rfc-editor.org/rfc/rfc8766)), unicast questions only. A question
+  about a name it has no registration for becomes an mDNS question through avahi (`X.default.service.arpa` ↔
+  `X.local`), collected for 250 ms. Browsing (PTR) merges registrations with what the LAN answers. So a
+  device that can only ask one unicast server still finds the LAN's printers, controllers, and update
+  servers. Answers carry a 10 s TTL: without DNS Push, the client must ask again to see changes.
+- Keeps registrations across restarts: each host's last signed update goes to `--state`, written to a
+  temporary file, flushed, and renamed. At start, the updates whose lease is still running are replayed.
 - Optionally runs a hook on every service add or remove.
 
-The SRP logic (parsing, SIG(0) verification, name ownership, leases) comes from
-[`rs-thread`](https://github.com/markushx/rs-thread)'s `SrpServer`, pinned to a commit. This crate adds
-socket I/O, the avahi D-Bus bridge, and installation.
+## Design
+
+The registrar is sans-I/O: `src/registrar.rs` and `src/proxy.rs` take datagrams, mDNS answers, and clock
+ticks, and return actions (send, publish, unpublish, browse, run the hook, save). They open no sockets, read
+no clock, and touch no files, so the tests drive them directly. `src/bin/srp-registrar.rs` is the I/O: the
+UDP socket, avahi on D-Bus, timers, the state file, and the self-installer.
+
+The SRP logic (parsing, SIG(0) verification, name ownership, leases) and the DNS wire code come from
+[`rs-thread`](https://github.com/markushx/rs-thread)'s `rs-thread-dns`, itself sans-I/O and pinned to a
+commit. mDNS is avahi's: probing, announcing, and conflict handling are not reimplemented here.
+
+Reference: Apple's SRP server in [mDNSResponder](https://github.com/apple-oss-distributions/mDNSResponder)
+(`ServiceRegistration/`: `srp-mdns-proxy.c`, `dnssd-proxy.c`). [PLAN.md](PLAN.md) compares the two feature by
+feature and lists what is still missing here.
 
 ## Install
 
@@ -65,7 +83,9 @@ srp-registrar uninstall            stop and remove the service
 
   --listen ADDR:PORT   where to listen           [default: [2001:1::3]:53]
   --allow PREFIX       accept updates from here; repeatable   [default: fc00::/7]
-  --max-lease SECS     longest lease granted     [default: 600]
+  --max-lease SECS     longest lease granted     [default: 97200, 27 h, as Apple's]
+  --state PATH         registrations kept across restarts  [default: /var/lib/srp-registrar/state]
+  --no-proxy           no discovery proxy: answer only from registrations
   --hook PATH          run on changes            [default: /etc/srp-registrar/hook, if present]
   --no-dummy           install only: do not create the dummy link srp0
 ```
@@ -113,8 +133,11 @@ after the first accepted update and 1 on failure.
 ## Limitations
 
 - UDP only. RFC 9665 also expects TCP for large updates; with UDP, one update must fit in 1232 bytes.
-- Registrations live in memory. After a restart, names reappear as clients refresh, which takes at most one
-  `--max-lease`. A name can be claimed by a different key in that window.
+- After a restart, a replayed host gets its full lease again, so it may outlive its client by one lease.
+  Hosts whose lease ran out but whose key lease had not are not kept: their names are free after a restart.
+- The discovery proxy answers unicast questions only: no DNS Push (RFC 8765), no long-lived subscriptions.
+- It answers as soon as avahi accepted the registration, before mDNS probing finished. A name conflict on
+  the LAN shows up in avahi's log, not as an error to the client.
 - IPv6 only.
 - It does not replicate between registrars. If two hosts serve the anycast address, each one knows only the
   clients routed to it.

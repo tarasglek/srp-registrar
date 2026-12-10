@@ -6,6 +6,9 @@ use std::sync::OnceLock;
 
 use rs_thread_core::time::Instant;
 
+pub mod proxy;
+pub mod registrar;
+
 /// RFC 9665 §10.5: the SRP anycast address used when no registrar is configured.
 pub const ANYCAST: Ipv6Addr = Ipv6Addr::new(0x2001, 1, 0, 0, 0, 0, 0, 3);
 
@@ -71,6 +74,34 @@ impl rand_core::TryRng for OsRng {
 
 impl rand_core::TryCryptoRng for OsRng {}
 
+/// The saved state: `SRPR1`, the save time (Unix seconds), then per host its remaining lease, the length
+/// and the bytes of its last accepted update. All big-endian.
+pub fn encode_state(saved_at: u64, entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"SRPR1".to_vec();
+    out.extend(saved_at.to_be_bytes());
+    for (left, m) in entries {
+        out.extend(left.to_be_bytes());
+        out.extend((m.len() as u16).to_be_bytes());
+        out.extend(m);
+    }
+    out
+}
+
+pub fn decode_state(b: &[u8]) -> Option<(u64, Vec<(u32, Vec<u8>)>)> {
+    let mut b = b.strip_prefix(b"SRPR1")?;
+    let (at, rest) = b.split_first_chunk::<8>()?;
+    b = rest;
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let (left, rest) = b.split_first_chunk::<4>()?;
+        let (len, rest) = rest.split_first_chunk::<2>()?;
+        let (m, rest) = rest.split_at_checked(u16::from_be_bytes(*len) as usize)?;
+        out.push((u32::from_be_bytes(*left), m.to_vec()));
+        b = rest;
+    }
+    Some((u64::from_be_bytes(*at), out))
+}
+
 /// A dotted name from wire-format labels, without the trailing dot.
 pub fn dotted(labels: impl Iterator<Item = impl AsRef<[u8]>>) -> String {
     labels
@@ -101,6 +132,13 @@ mod tests {
     fn txt_empty_record_is_no_strings() {
         assert!(txt_strings(&[0]).is_empty());
         assert_eq!(txt_strings(b"\x03a=b\x00\x01c"), vec![b"a=b".to_vec(), b"c".to_vec()]);
+    }
+
+    #[test]
+    fn state_round_trip() {
+        let e = vec![(7200, b"abc".to_vec()), (5, Vec::new())];
+        assert_eq!(decode_state(&encode_state(99, &e)), Some((99, e)));
+        assert_eq!(decode_state(b"SRPR1\0\0\0\0\0\0\0\x01\0\0\0\x05\0\x09ab"), None);
     }
 
     #[test]

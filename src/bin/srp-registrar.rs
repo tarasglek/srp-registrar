@@ -1,179 +1,87 @@
 //! srp-registrar: an SRP registrar (RFC 9665) for a LAN, publishing registrations by mDNS through avahi.
 //!
-//! The SRP rules (SIG(0) check, first come first served names, leases) are rs-thread's `SrpServer`; this file
-//! is I/O, the avahi bridge, and a self-installer. See README.md.
+//! The registrar itself is `srp_registrar::registrar`, without I/O. This file is the I/O: the socket, avahi on
+//! D-Bus, the clock, the state file, the hook, and a self-installer. See README.md.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::{SocketAddr, SocketAddrV6, UdpSocket};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 
-use srp_registrar::{dotted, now, txt_strings, Prefix, ANYCAST};
-use rs_thread_core::crypto::SoftCrypto;
-use rs_thread_dns::srp::server::{LeaseConfig, SrpServer};
-use zbus::blocking::Connection;
+use srp_registrar::registrar::{Action, Config as RegConfig, HostView, Registrar};
+use srp_registrar::{decode_state, encode_state, now, Prefix, ANYCAST};
+use zbus::blocking::{Connection, MessageIterator};
 use zbus::zvariant::OwnedObjectPath;
 
-type Server = SrpServer<128, 512, 16>;
-
 const AVAHI: &str = "org.freedesktop.Avahi";
+const SERVER: &str = "org.freedesktop.Avahi.Server";
+const GROUP: &str = "org.freedesktop.Avahi.EntryGroup";
+const BROWSER: &str = "org.freedesktop.Avahi.RecordBrowser";
 const IF_UNSPEC: i32 = -1;
 const PROTO_UNSPEC: i32 = -1;
 const PUBLISH_NO_REVERSE: u32 = 16;
+/// How long a discovery proxy question collects mDNS answers. Responders answer within 20-120 ms.
+const BROWSE: Duration = Duration::from_millis(250);
 
-/// What is published for one host. Compared to decide whether its entry group changes.
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct HostView {
-    addresses: Vec<String>,
-    services: Vec<ServiceView>,
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
-struct ServiceView {
-    instance: String,
-    stype: String,
-    sub_types: Vec<String>,
-    port: u16,
-    txt: Vec<Vec<u8>>,
-}
-
-/// Every live registration, by host label.
-fn snapshot(srv: &Server) -> BTreeMap<String, HostView> {
-    let mut out = BTreeMap::new();
-    for h in srv.hosts().filter(|h| !h.is_deleted()) {
-        let mut services: Vec<ServiceView> = srv
-            .services_of(h)
-            .filter(|s| !s.deleted)
-            .map(|s| {
-                // service_name: _type._proto.<domain>; keep the first two labels.
-                let stype = dotted(s.service_name.labels().take(2));
-                ServiceView {
-                    instance: String::from_utf8_lossy(s.instance_label()).into_owned(),
-                    sub_types: (0..s.sub_types.len())
-                        .map(|i| String::from_utf8_lossy(s.sub_type_label(i)).into_owned())
-                        .collect(),
-                    stype,
-                    port: s.port,
-                    txt: txt_strings(&s.txt),
-                }
-            })
-            .collect();
-        services.sort();
-        let addresses = h.addresses.iter().map(|a| a.to_string()).collect();
-        out.insert(String::from_utf8_lossy(h.label()).into_owned(), HostView { addresses, services });
-    }
-    out
-}
-
+/// avahi on one system bus connection: entry groups per host, record browsers for the discovery proxy.
 struct Avahi {
-    conn: Option<Connection>,
+    bus: Connection,
     cookie: u32,
     groups: BTreeMap<String, OwnedObjectPath>,
 }
 
 impl Avahi {
-    fn connect(&mut self) -> zbus::Result<&Connection> {
-        if self.conn.is_none() {
-            let c = Connection::system()?;
-            let cookie: u32 = c
-                .call_method(Some(AVAHI), "/", Some("org.freedesktop.Avahi.Server"), "GetLocalServiceCookie", &())?
-                .body()
-                .deserialize()?;
-            self.cookie = cookie;
-            self.groups.clear();
-            self.conn = Some(c);
-        }
-        Ok(self.conn.as_ref().unwrap())
-    }
-
-    /// True if avahi restarted (new cookie) or the bus went away: everything must be published again.
-    fn restarted(&mut self) -> bool {
-        let Some(c) = self.conn.as_ref() else { return true };
-        let cookie: zbus::Result<u32> = c
-            .call_method(Some(AVAHI), "/", Some("org.freedesktop.Avahi.Server"), "GetLocalServiceCookie", &())
-            .and_then(|r| r.body().deserialize());
-        match cookie {
-            Ok(k) if k == self.cookie => false,
-            _ => {
-                self.conn = None;
-                self.groups.clear();
-                true
-            }
-        }
-    }
-
-    fn group_call<B>(&self, path: &OwnedObjectPath, method: &str, body: &B) -> zbus::Result<()>
+    fn call<B>(&self, path: &str, iface: &str, method: &str, body: &B) -> zbus::Result<zbus::message::Message>
     where
         B: serde::ser::Serialize + zbus::zvariant::DynamicType,
     {
-        self.conn
-            .as_ref()
-            .unwrap()
-            .call_method(Some(AVAHI), path.as_str(), Some("org.freedesktop.Avahi.EntryGroup"), method, body)?;
-        Ok(())
+        self.bus.call_method(Some(AVAHI), path, Some(iface), method, body)
+    }
+
+    fn cookie(&self) -> zbus::Result<u32> {
+        self.call("/", SERVER, "GetLocalServiceCookie", &())?.body().deserialize()
     }
 
     fn publish(&mut self, host: &str, v: &HostView) -> zbus::Result<()> {
-        self.connect()?;
         let path = match self.groups.get(host) {
             Some(p) => {
-                self.group_call(p, "Reset", &())?;
+                self.call(p, GROUP, "Reset", &())?;
                 p.clone()
             }
             None => {
-                let p: OwnedObjectPath = self
-                    .conn
-                    .as_ref()
-                    .unwrap()
-                    .call_method(Some(AVAHI), "/", Some("org.freedesktop.Avahi.Server"), "EntryGroupNew", &())?
-                    .body()
-                    .deserialize()?;
+                let p: OwnedObjectPath = self.call("/", SERVER, "EntryGroupNew", &())?.body().deserialize()?;
                 self.groups.insert(host.to_string(), p.clone());
                 p
             }
         };
         let fqdn = format!("{host}.local");
         for a in &v.addresses {
-            self.group_call(&path, "AddAddress", &(IF_UNSPEC, PROTO_UNSPEC, PUBLISH_NO_REVERSE, fqdn.as_str(), a.as_str()))?;
+            self.call(&path, GROUP, "AddAddress", &(IF_UNSPEC, PROTO_UNSPEC, PUBLISH_NO_REVERSE, fqdn.as_str(), a.as_str()))?;
         }
         for s in &v.services {
-            self.group_call(
-                &path,
-                "AddService",
-                &(IF_UNSPEC, PROTO_UNSPEC, 0u32, s.instance.as_str(), s.stype.as_str(), "", fqdn.as_str(), s.port, &s.txt),
-            )?;
+            let svc = (IF_UNSPEC, PROTO_UNSPEC, 0u32, s.instance.as_str(), s.stype.as_str(), "", fqdn.as_str(), s.port, &s.txt);
+            self.call(&path, GROUP, "AddService", &svc)?;
             for sub in &s.sub_types {
                 let st = format!("{sub}._sub.{}", s.stype);
-                self.group_call(
-                    &path,
-                    "AddServiceSubtype",
-                    &(IF_UNSPEC, PROTO_UNSPEC, 0u32, s.instance.as_str(), s.stype.as_str(), "", st.as_str()),
-                )?;
+                let body = (IF_UNSPEC, PROTO_UNSPEC, 0u32, s.instance.as_str(), s.stype.as_str(), "", st.as_str());
+                self.call(&path, GROUP, "AddServiceSubtype", &body)?;
             }
         }
-        self.group_call(&path, "Commit", &())
+        self.call(&path, GROUP, "Commit", &()).map(|_| ())
     }
 
     fn unpublish(&mut self, host: &str) {
         if let Some(p) = self.groups.remove(host) {
-            if self.conn.is_some() {
-                let _ = self.group_call(&p, "Free", &());
-            }
+            let _ = self.call(&p, GROUP, "Free", &());
         }
     }
-}
 
-/// One line per (instance, type, host, address, port) for the hook.
-fn hook_lines(m: &BTreeMap<String, HostView>) -> BTreeSet<[String; 5]> {
-    let mut out = BTreeSet::new();
-    for (host, v) in m {
-        for s in &v.services {
-            let addr = v.addresses.first().cloned().unwrap_or_default();
-            out.insert([s.instance.clone(), s.stype.clone(), host.clone(), addr, s.port.to_string()]);
-        }
+    fn browse(&self, name: &str, rtype: u16) -> zbus::Result<OwnedObjectPath> {
+        self.call("/", SERVER, "RecordBrowserNew", &(IF_UNSPEC, PROTO_UNSPEC, name, 1u16, rtype, 0u32))?.body().deserialize()
     }
-    out
 }
 
 fn run_hook(hook: &Path, op: &str, l: &[String; 5]) {
@@ -186,6 +94,21 @@ fn run_hook(hook: &Path, op: &str, l: &[String; 5]) {
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Write to a temporary file, flush it to disk, rename over the old one: a crash leaves the old or the new
+/// file, never half of one.
+fn save(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("new");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::File::open(path.parent().unwrap_or(Path::new("/")))?.sync_all()
+}
+
 const USAGE: &str = "\
 usage: srp-registrar [run] [OPTIONS]      serve
        srp-registrar install [OPTIONS]    install as a systemd service with these OPTIONS, start it
@@ -194,7 +117,9 @@ usage: srp-registrar [run] [OPTIONS]      serve
 options:
   --listen ADDR:PORT   where to listen           [default: [2001:1::3]:53, the RFC 9665 anycast]
   --allow PREFIX       accept updates from here; repeatable   [default: fc00::/7]
-  --max-lease SECS     longest lease granted     [default: 600]
+  --max-lease SECS     longest lease granted     [default: 97200, 27 h]
+  --state PATH         registrations kept here across restarts  [default: /var/lib/srp-registrar/state]
+  --no-proxy           answer only from registrations, do not ask mDNS (no discovery proxy)
   --hook PATH          run `PATH add|del INSTANCE TYPE HOST ADDRESS PORT` on changes
                                                  [default: /etc/srp-registrar/hook, if present]
 install only:
@@ -205,6 +130,8 @@ struct Config {
     listen: SocketAddr,
     allow: Vec<Prefix>,
     max_lease: u32,
+    state: String,
+    proxy: bool,
     hook: String,
     dummy: bool,
     /// The options as given, for the installed unit's ExecStart.
@@ -220,7 +147,9 @@ fn parse(args: impl Iterator<Item = String>) -> Config {
     let mut c = Config {
         listen: SocketAddr::new(ANYCAST.into(), 53),
         allow: Vec::new(),
-        max_lease: 600,
+        max_lease: 97200,
+        state: "/var/lib/srp-registrar/state".into(),
+        proxy: true,
         hook: "/etc/srp-registrar/hook".into(),
         dummy: true,
         raw: Vec::new(),
@@ -231,12 +160,18 @@ fn parse(args: impl Iterator<Item = String>) -> Config {
             c.dummy = false;
             continue;
         }
+        if a == "--no-proxy" {
+            c.proxy = false;
+            c.raw.push(a);
+            continue;
+        }
         let v = args.next().unwrap_or_else(|| die(format!("{a} needs a value")));
         match a.as_str() {
             "--listen" => c.listen = v.parse().unwrap_or_else(|e| die(format!("--listen {v}: {e}"))),
             "--allow" => c.allow.push(v.parse().unwrap_or_else(|e| die(format!("--allow {v}: {e}")))),
             "--max-lease" => c.max_lease = v.parse().unwrap_or_else(|e| die(format!("--max-lease {v}: {e}"))),
             "--hook" => c.hook = v.clone(),
+            "--state" => c.state = v.clone(),
             _ => die(format!("unknown option {a}")),
         }
         c.raw.extend([a, v]);
@@ -318,6 +253,8 @@ PrivateDevices=yes
 PrivateIPC=yes
 RemoveIPC=yes
 UMask=0077
+# --state lives here, the only writable place.
+StateDirectory=srp-registrar
 ProtectProc=invisible
 ProcSubset=pid
 
@@ -421,79 +358,147 @@ fn main() {
     }
 }
 
+enum Event {
+    Datagram(SocketAddrV6, Vec<u8>),
+    /// avahi found a record for one of our browsers.
+    Record(String, u16, Vec<u8>),
+}
+
 fn run(c: Config) {
     let sock = UdpSocket::bind(c.listen).unwrap_or_else(|e| die(format!("bind {}: {e}", c.listen)));
-    let allow: Vec<String> = c.allow.iter().map(|p| p.to_string()).collect();
-    eprintln!("srp-registrar on {}, leases <= {} s, updates from {}", c.listen, c.max_lease, allow.join(" "));
-    let hook = Path::new(&c.hook);
+    let bus = Connection::system().unwrap_or_else(|e| die(format!("system bus: {e}")));
+    let (tx, rx) = mpsc::channel();
 
-    let mut srv: Box<Server> = Box::new(Server::new());
-    let lc = LeaseConfig { min_lease: 30, max_lease: c.max_lease, min_key_lease: 30, max_key_lease: 189 * 3600 };
-    assert!(srv.set_lease_config(lc));
-    let crypto = SoftCrypto;
-    let mut avahi = Avahi { conn: None, cookie: 0, groups: BTreeMap::new() };
-    let mut published: BTreeMap<String, HostView> = BTreeMap::new(); // what avahi has
-    let mut hooked: BTreeSet<[String; 5]> = BTreeSet::new(); // what the hook was told
-    let mut last_check = std::time::Instant::now();
-    let (mut buf, mut out) = ([0u8; 1500], [0u8; 1500]);
-    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (s, t) = (sock.try_clone().unwrap(), tx.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            if let Ok((n, SocketAddr::V6(from))) = s.recv_from(&mut buf) {
+                if t.send(Event::Datagram(from, buf[..n].to_vec())).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    // avahi sends a browser's signals to the connection that made it: listen on the same one, from before
+    // the first browser exists.
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(BROWSER)
+        .and_then(|r| r.member("ItemNew"))
+        .map(|r| r.build())
+        .unwrap();
+    let signals = MessageIterator::for_match_rule(rule, &bus, None).unwrap_or_else(|e| die(format!("avahi signals: {e}")));
+    std::thread::spawn(move || {
+        for m in signals.flatten() {
+            let path = m.header().path().map(|p| p.to_string()).unwrap_or_default();
+            if let Ok((_, _, _, _, rt, rdata, _)) = m.body().deserialize::<(i32, i32, String, u16, u16, Vec<u8>, u32)>() {
+                if tx.send(Event::Record(path, rt, rdata)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    let mut avahi = Avahi { bus, cookie: 0, groups: BTreeMap::new() };
+    avahi.cookie = avahi.cookie().unwrap_or_else(|e| die(format!("avahi: {e}")));
+    let hook = Path::new(&c.hook);
+    let state = Path::new(&c.state);
+    let mut reg = Registrar::new(RegConfig { allow: c.allow.clone(), max_lease: c.max_lease, proxy: c.proxy });
+    eprintln!(
+        "srp-registrar on {}, leases <= {} s, updates from {}, discovery proxy {}",
+        c.listen,
+        c.max_lease,
+        c.allow.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" "),
+        if c.proxy { "on" } else { "off" }
+    );
+
+    let mut actions = match std::fs::read(state).ok().as_deref().map(decode_state) {
+        Some(Some((at, saved))) => {
+            eprintln!("restoring {} hosts from {}", saved.len(), state.display());
+            reg.restore(now(), saved, unix_now().saturating_sub(at))
+        }
+        Some(None) => {
+            eprintln!("{}: not a state file, starting empty", state.display());
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    // Open browsers: path → (question id, when to answer, what came in).
+    let mut browsing: BTreeMap<String, (u64, Instant, Vec<(u16, Vec<u8>)>)> = BTreeMap::new();
+    let (mut last_tick, mut last_check) = (Instant::now(), Instant::now());
 
     loop {
-        match sock.recv_from(&mut buf) {
-            Ok((n, SocketAddr::V6(from))) if c.allow.iter().any(|p| p.contains(from.ip())) => {
-                let t = now();
-                let len = match srv.handle_message(t, &buf[..n], &crypto, &mut out) {
-                    Some(r) => {
-                        eprintln!("update from {from}: rcode {} committed {}", r.rcode, r.committed);
-                        Some(r.len)
-                    }
-                    None => srv.handle_query(t, &buf[..n], &mut out),
-                };
-                if let Some(len) = len.filter(|l| *l > 0) {
-                    let _ = sock.send_to(&out[..len], from);
+        for a in actions.drain(..).collect::<Vec<_>>() {
+            match a {
+                Action::Send { to, data } => {
+                    let _ = sock.send_to(&data, to);
                 }
-            }
-            Ok(_) => {}
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(e) => eprintln!("recv: {e}"),
-        }
-        srv.poll(now());
-
-        // avahi gone or restarted: publish everything again.
-        if last_check.elapsed() >= Duration::from_secs(30) {
-            last_check = std::time::Instant::now();
-            if avahi.restarted() {
-                published.clear();
-            }
-        }
-
-        let want = snapshot(&srv);
-        if want != published {
-            for host in published.keys().filter(|h| !want.contains_key(*h)).cloned().collect::<Vec<_>>() {
-                eprintln!("unpublish {host}");
-                avahi.unpublish(&host);
-            }
-            let mut failed = false;
-            for (host, v) in &want {
-                if published.get(host) != Some(v) {
-                    eprintln!("publish {host} {:?} {} services", v.addresses, v.services.len());
-                    if let Err(e) = avahi.publish(host, v) {
+                Action::Publish { host, view } => {
+                    eprintln!("publish {host} {:?} {} services", view.addresses, view.services.len());
+                    if let Err(e) = avahi.publish(&host, &view) {
                         eprintln!("avahi {host}: {e}");
-                        failed = true;
+                        reg.mdns_restarted(); // try all again at the next tick
+                    }
+                }
+                Action::Unpublish { host } => {
+                    eprintln!("unpublish {host}");
+                    avahi.unpublish(&host);
+                }
+                Action::Hook { op, line } => run_hook(hook, op, &line),
+                Action::Browse { id, name, rtype } => match avahi.browse(&name, rtype) {
+                    Ok(p) => {
+                        browsing.insert(p.to_string(), (id, Instant::now() + BROWSE, Vec::new()));
+                    }
+                    Err(e) => {
+                        eprintln!("browse {name}: {e}");
+                        actions.extend(reg.mdns_answer(id, &[]));
+                    }
+                },
+                Action::Save(entries) => {
+                    if let Err(e) = save(state, &encode_state(unix_now(), &entries)) {
+                        eprintln!("{}: {e}", state.display());
                     }
                 }
             }
-            // A failed publish: drop the connection, so the 30 s check publishes everything again.
-            if failed {
-                avahi.conn = None;
-            }
-            published = want.clone();
         }
-        let hooks = hook_lines(&want);
-        if hooks != hooked {
-            hooked.difference(&hooks).for_each(|l| run_hook(hook, "del", l));
-            hooks.difference(&hooked).for_each(|l| run_hook(hook, "add", l));
-            hooked = hooks;
+
+        let wake = browsing.values().map(|b| b.1).min().unwrap_or(Instant::now() + Duration::from_secs(1));
+        match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+            Ok(Event::Datagram(from, data)) => actions.extend(reg.datagram(now(), from, &data)),
+            Ok(Event::Record(path, rt, rdata)) => {
+                if let Some(b) = browsing.get_mut(&path) {
+                    b.2.push((rt, rdata));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => die("socket or D-Bus reader stopped"),
+        }
+        let done: Vec<String> = browsing.iter().filter(|(_, b)| b.1 <= Instant::now()).map(|(p, _)| p.clone()).collect();
+        for p in done {
+            let (id, _, found) = browsing.remove(&p).unwrap();
+            let _ = avahi.call(&p, BROWSER, "Free", &());
+            actions.extend(reg.mdns_answer(id, &found));
+        }
+
+        if last_check.elapsed() >= Duration::from_secs(30) {
+            last_check = Instant::now();
+            // A new cookie: avahi restarted and forgot our groups. No answer: the bus is gone, systemd
+            // restarts us and the state file brings the registrations back.
+            match avahi.cookie() {
+                Ok(k) if k == avahi.cookie => {}
+                Ok(k) => {
+                    eprintln!("avahi restarted: publishing again");
+                    avahi.cookie = k;
+                    avahi.groups.clear();
+                    reg.mdns_restarted();
+                }
+                Err(e) => die(format!("avahi: {e}")),
+            }
+        }
+        if last_tick.elapsed() >= Duration::from_secs(5) {
+            last_tick = Instant::now();
+            actions.extend(reg.tick(now()));
         }
     }
 }

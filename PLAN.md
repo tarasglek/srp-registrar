@@ -9,9 +9,9 @@ Reference: Apple `mDNSResponder-2881.120.11`, `ServiceRegistration/` (`srp-mdns-
 |---|---|---|---|
 | SRP update, SIG(0), first come first served, subtypes | yes | yes (rs-thread) | - |
 | Publish to mDNS, republish after daemon restart | yes | yes (avahi) | - |
-| Lease bounds | min/max flags, max 27 h default (`srp-mdns-proxy.c:3887`) | `--max-lease` default 600 s | 1 |
-| Discovery proxy: unicast DNS question → mDNS answer | yes (`dnssd-proxy.c`) | no: only own registrations | 2 |
-| Registrations survive restart | no on Linux (replication only; dataset id store unimplemented, `srp-replication.c:4847`) | no | 3 |
+| Lease bounds | min/max flags, max 27 h default (`srp-mdns-proxy.c:3887`) | `--max-lease` default 27 h | done |
+| Discovery proxy: unicast DNS question → mDNS answer | yes (`dnssd-proxy.c`) | yes, avahi RecordBrowser | done |
+| Registrations survive restart | no on Linux (replication only; dataset id store unimplemented, `srp-replication.c:4847`) | yes, replay of signed updates | done |
 | Answer only after mDNS registration is done; LAN name conflict → error to client | yes (`srp-mdns-proxy.c:1970`, `2458`) | no: answers at once, avahi collisions ignored | 4 |
 | Retry failed mDNS registration | yes (`wait_retry`, max 120 s) | drop D-Bus connection, republish all within 30 s | - |
 | Server address only while server is alive | n/a (Thread netdata) | no: static `srp0` | 5 |
@@ -23,6 +23,8 @@ Reference: Apple `mDNSResponder-2881.120.11`, `ServiceRegistration/` (`srp-mdns-
 | Discovery relay across links, Thread netdata, compressed SRP, NAT64 | yes | no | no: one LAN; Thread side lives on the border routers |
 
 ## Steps
+
+Done: 1, 2, 3 (sans-I/O core: `src/registrar.rs`, `src/proxy.rs`).
 
 Each step is one commit with tests; the earlier steps do not depend on the later ones.
 
@@ -41,7 +43,7 @@ Each step is one commit with tests; the earlier steps do not depend on the later
 4. **Wait for avahi before answering.** After `Commit`, wait for EntryGroup `StateChanged` Established
    (probing, ~1 s; cap 3 s). On Collision: remove the host again and answer YXDOMAIN, so the client picks
    another name. Needs rs-thread's commit split from its reply, or an undo: check the API first.
-6. **Anycast only while healthy.** The registrar adds `2001:1::3` to `srp0` when its socket is up and
+5. **Anycast only while healthy.** The registrar adds `2001:1::3` to `srp0` when its socket is up and
    avahi answers, removes it on exit (unit `ExecStartPre=+`/`ExecStopPost=+`, or the program with
    `CAP_NET_ADMIN`). A second registrar elsewhere: same address, higher Babel metric. Backup starts empty;
    devices move as they refresh.
